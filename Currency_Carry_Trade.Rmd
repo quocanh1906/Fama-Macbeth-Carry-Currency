@@ -1,0 +1,951 @@
+---
+title: "Empirical Finance CW2 – Exercise 1 (Fixed)"
+author: "Quoc Anh Nguyen"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# ── 0. Packages ────────────────────────────────────────────────────────────────
+
+```{r packages}
+# install.packages(c("moments","corpcor","PerformanceAnalytics","sandwich","lmtest"))
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(xts)
+library(zoo)
+library(corpcor)            # Ledoit-Wolf shrinkage via cov.shrink()
+library(PerformanceAnalytics)
+library(moments)
+library(sandwich)           # NeweyWest()
+library(lmtest)             # coeftest()
+```
+
+# ── 1. Data ─────────────────────────────────────────────────────────────────────
+
+```{r load_data}
+path <- "/Users/quoc/Imperial College/Term 2/Empirical Method/Assignment 2/Factors_Net.xlsx"
+
+raw <- read_excel(path) %>%
+  rename(date = 1) %>%
+  mutate(date = as.Date(as.character(date), format = "%Y%m%d")) %>%
+  arrange(date)
+
+# All 11 strategies from currencyfactors.com (N = 11)
+strategies <- c("DOL","CDOL","CAR","VAL","M1M","M3M","M6M","M1Y","VOL","SKEW","KURT")
+missing    <- setdiff(strategies, names(raw))
+if (length(missing) > 0) warning("Missing columns: ", paste(missing, collapse=", "))
+strategies_use <- intersect(strategies, names(raw))
+
+dat <- raw %>%
+  select(date, all_of(strategies_use)) %>%
+  filter(if_all(all_of(strategies_use), ~ !is.na(.x)))
+
+R_xts <- xts(as.matrix(dat[, strategies_use]), order.by = dat$date)
+
+cat("Universe: N =", ncol(R_xts), "strategies\n")
+cat("Sample  : T =", nrow(R_xts), "months\n")
+cat("From    :", format(start(R_xts)), "to", format(end(R_xts)), "\n")
+```
+```{r load_portfolios}
+read_P1P5 <- function(path, prefix) {
+  df <- read_excel(path) %>%
+    mutate(date = as.Date(as.character(date), format = "%Y%m%d")) %>%
+    arrange(date) %>%
+    select(date, any_of(paste0("P", 1:5)))
+  names(df) <- c("date", paste0(prefix, "_P", 1:5))
+  df
+}
+
+base <- "/Users/quoc/Imperial College/Term 2/Empirical Method/Assignment 2/"
+
+carry_df <- read_P1P5(paste0(base, "Carry.xlsx"),   "Carry")
+value_df <- read_P1P5(paste0(base, "Value.xlsx"),   "Value")
+mom1_df  <- read_P1P5(paste0(base, "1M Mom.xlsx"),  "M1M")
+mom3_df  <- read_P1P5(paste0(base, "3M Mom.xlsx"),  "M3M")
+mom6_df  <- read_P1P5(paste0(base, "6M Mom.xlsx"),  "M6M")
+mom12_df <- read_P1P5(paste0(base, "1Y Mom.xlsx"),  "M1Y")
+
+# Merge all 30 portfolios; drop any month where ANY portfolio is missing
+port_df <- carry_df %>%
+  full_join(value_df, by = "date") %>%
+  full_join(mom1_df,  by = "date") %>%
+  full_join(mom3_df,  by = "date") %>%
+  full_join(mom6_df,  by = "date") %>%
+  full_join(mom12_df, by = "date") %>%
+  arrange(date) %>%
+  filter(if_all(-date, ~ !is.na(.x)))
+
+port_cols <- setdiff(names(port_df), "date")
+cat("Portfolios :", length(port_cols), "\n")
+cat("Date range :", format(min(port_df$date)), "to", format(max(port_df$date)), "\n")
+cat("Obs        :", nrow(port_df), "\n")
+```
+
+# ── 2. Helper functions ─────────────────────────────────────────────────────────
+
+```{r helpers}
+# ---- Ledoit-Wolf shrinkage covariance (corpcor) ----
+shrink_cov <- function(X) {
+  S <- corpcor::cov.shrink(as.matrix(X), verbose = FALSE)
+  S + diag(1e-10, ncol(S))   # tiny ridge for numerical stability
+}
+
+# ---- Rescale raw weights to annualised vol target sigma_star ----
+rescale_to_target_vol <- function(omega, Sigma, sigma_m) {
+  v <- as.numeric(t(omega) %*% Sigma %*% omega)
+  if (!is.finite(v) || v <= 0) return(rep(NA_real_, length(omega)))
+  (sigma_m / sqrt(v)) * omega
+}
+
+# ---- Global minimum-variance weights (sum to 1) ----
+minvar_raw <- function(Sigma) {
+  N   <- ncol(Sigma)
+  one <- rep(1, N)
+  invS <- tryCatch(solve(Sigma), error = function(e) NULL)
+  if (is.null(invS)) return(rep(NA_real_, N))
+  num <- as.numeric(invS %*% one)
+  den <- as.numeric(t(one) %*% invS %*% one)
+  if (!is.finite(den) || den == 0) return(rep(NA_real_, N))
+  num / den
+}
+
+# ---- MaxRet: mean-variance, sum-to-1 constraint, vol target sigma_m ----
+# Per Appendix E: maximise w'mu s.t. sqrt(w'Sw) = sigma_m AND 1'w = 1.
+# Returns w directly (no post-rescaling needed).
+weights_MaxRet <- function(mu, Sigma, sigma_m) {
+  mu  <- as.numeric(mu)
+  N   <- length(mu)
+  one <- rep(1, N)
+
+  invS <- tryCatch(solve(Sigma), error = function(e) NULL)
+  if (is.null(invS)) return(rep(NA_real_, N))
+
+  A <- as.numeric(t(mu)  %*% invS %*% mu)
+  B <- as.numeric(t(mu)  %*% invS %*% one)
+  C <- as.numeric(t(one) %*% invS %*% one)
+  D <- A * C - B^2
+
+  s2_gmv <- 1 / C
+  s2_tar <- sigma_m^2
+
+  if (!is.finite(D) || abs(D) < 1e-14 || !is.finite(s2_gmv) || C <= 0) {
+    return(as.numeric(invS %*% one) / C)
+  }
+  if (s2_tar <= s2_gmv + 1e-12) {
+    return(as.numeric(invS %*% one) / C)
+  }
+
+  a <- C; b <- -2 * B; c_coef <- A - D * s2_tar
+  disc <- b^2 - 4 * a * c_coef
+  if (!is.finite(disc) || disc < 0) disc <- 0
+
+  m1 <- (-b + sqrt(disc)) / (2 * a)
+  m2 <- (-b - sqrt(disc)) / (2 * a)
+  m  <- max(m1, m2)
+
+  alpha <- (C * m - B) / D
+  beta  <- (A - B * m) / D
+  w     <- as.numeric(invS %*% (alpha * mu + beta * one))
+  w / sum(w)   # enforce sum-to-1 numerically
+}
+
+# ---- Newey-West t-stat for mean of a return series ----
+nw_tstat <- function(x, lag = 6) {
+  x  <- na.omit(as.numeric(x))
+  fit <- lm(x ~ 1)
+  vc  <- NeweyWest(fit, lag = lag, prewhite = FALSE, adjust = TRUE)
+  list(
+    mean_ann = mean(x) * 12,
+    se_nw    = sqrt(vc[1, 1]),
+    t_nw     = coef(fit)[1] / sqrt(vc[1, 1])
+  )
+}
+
+# ---- Correct Sortino ratio (consistent formula for ALL strategies) ----
+# = annualised mean / annualised downside deviation (MAR = 0)
+sortino_correct <- function(x) {
+  x  <- na.omit(as.numeric(x))
+  dd_monthly <- sqrt(mean(pmin(x, 0)^2))           # monthly downside dev
+  dd_ann     <- dd_monthly * sqrt(12)
+  if (!is.finite(dd_ann) || dd_ann == 0) return(NA_real_)
+  (mean(x) * 12) / dd_ann
+}
+```
+
+> **Note on MEAN weights and KURT**: KURT has a negative historical mean return
+> (−1.1% p.a.), so the MEAN rule assigns it a small negative weight (≈ −3%).
+> This is consistent with Appendix E (the paper does not restrict weights to be
+> positive for the MEAN rule), but it means MEAN can take a modest short
+> position in KURT. The SR rule similarly assigns KURT a negative weight because
+> its Sharpe ratio is negative. All other strategies have positive means and
+> Sharpe ratios, so this only affects KURT.
+
+# ── 3. Parameters ───────────────────────────────────────────────────────────────
+
+```{r params}
+sigma_star_annual <- 0.10
+sigma_star_month  <- sigma_star_annual / sqrt(12)
+
+# FIX 1 ── Expanding window (Appendix E: "estimation window expands over time")
+# The initial window is 36 months; thereafter the window grows each month.
+# The ORIGINAL code accidentally used a ROLLING window of 36 months in the CPS
+# section. All seven combination rules and CPS now use the SAME expanding window.
+init_win <- 36   # minimum history before forming first weights
+
+R     <- R_xts
+Tn    <- nrow(R)
+N     <- ncol(R)
+R_mat <- as.matrix(R)
+
+methods <- c("1N","MEAN","VOL","SR","TOP3","MaxRet","MinVar")
+```
+
+# ── 4. Q1 — Baseline combination rules (expanding window) ──────────────────────
+
+```{r baseline_loop}
+ret_comb <- matrix(NA_real_, nrow = Tn, ncol = length(methods),
+                   dimnames = list(NULL, methods))
+
+W <- lapply(methods, function(m) {
+  mat <- matrix(NA_real_, nrow = Tn, ncol = N)
+  colnames(mat) <- colnames(R)
+  mat
+})
+names(W) <- methods
+
+for (t in init_win:(Tn - 1)) {
+
+  # FIX 1: expanding window — always use ALL history up to t
+  X_hist  <- R_mat[1:t, , drop = FALSE]
+  mu_t    <- colMeans(X_hist)
+  sd_t    <- apply(X_hist, 2, sd)
+  SR_t    <- mu_t / sd_t
+  Sigma_t <- shrink_cov(X_hist)
+
+  # ---- 1/N ----
+  omega_1N <- rep(1 / N, N)
+  w_1N <- rescale_to_target_vol(omega_1N, Sigma_t, sigma_star_month)
+
+  # ---- MEAN  (omega_s = mu_s / sum_j mu_j; can be negative for KURT) ----
+  denom_mu  <- sum(mu_t)
+  omega_mean <- if (is.finite(denom_mu) && abs(denom_mu) > 1e-12) {
+    mu_t / denom_mu
+  } else {
+    rep(1 / N, N)
+  }
+  w_mean <- rescale_to_target_vol(omega_mean, Sigma_t, sigma_star_month)
+
+  # ---- VOL  (omega_s = (1/sigma_s) / sum_j(1/sigma_j) — always positive) ----
+  inv_sd <- 1 / sd_t
+  inv_sd[!is.finite(inv_sd)] <- NA_real_
+  denom_vol <- sum(inv_sd, na.rm = TRUE)
+  omega_vol <- if (is.finite(denom_vol) && denom_vol > 0) {
+    inv_sd / denom_vol
+  } else {
+    rep(1 / N, N)
+  }
+  w_vol <- rescale_to_target_vol(omega_vol, Sigma_t, sigma_star_month)
+
+  # ---- SR  (omega_s = SR_s / sum_j SR_j; negative for KURT) ----
+  denom_sr  <- sum(SR_t)
+  omega_sr  <- if (is.finite(denom_sr) && abs(denom_sr) > 1e-12) {
+    SR_t / denom_sr
+  } else {
+    rep(1 / N, N)
+  }
+  w_sr <- rescale_to_target_vol(omega_sr, Sigma_t, sigma_star_month)
+
+  # ---- TOP3 (concentrate on top-3 Sharpe strategies) ----
+  ord        <- order(SR_t, decreasing = TRUE, na.last = NA)
+  top_idx    <- ord[seq_len(min(3L, length(ord)))]
+  omega_top3 <- rep(0, N)
+  denom_top  <- sum(SR_t[top_idx])
+  if (is.finite(denom_top) && abs(denom_top) > 1e-12) {
+    omega_top3[top_idx] <- SR_t[top_idx] / denom_top
+  } else {
+    omega_top3[top_idx] <- 1 / length(top_idx)
+  }
+  w_top3 <- rescale_to_target_vol(omega_top3, Sigma_t, sigma_star_month)
+
+  # ---- MaxRet (constrained MV, sum-to-1, vol target) ----
+  w_maxret <- weights_MaxRet(mu_t, Sigma_t, sigma_star_month)
+
+  # ---- MinVar ----
+  omega_minvar <- minvar_raw(Sigma_t)
+  w_minvar <- rescale_to_target_vol(omega_minvar, Sigma_t, sigma_star_month)
+
+  # Store weights
+  W[["1N"]][t, ]     <- w_1N
+  W[["MEAN"]][t, ]   <- w_mean
+  W[["VOL"]][t, ]    <- w_vol
+  W[["SR"]][t, ]     <- w_sr
+  W[["TOP3"]][t, ]   <- w_top3
+  W[["MaxRet"]][t, ] <- w_maxret
+  W[["MinVar"]][t, ] <- w_minvar
+
+  # Out-of-sample return at t+1
+  r_next <- R_mat[t + 1, ]
+  ret_comb[t + 1, "1N"]     <- sum(w_1N     * r_next, na.rm = FALSE)
+  ret_comb[t + 1, "MEAN"]   <- sum(w_mean   * r_next, na.rm = FALSE)
+  ret_comb[t + 1, "VOL"]    <- sum(w_vol    * r_next, na.rm = FALSE)
+  ret_comb[t + 1, "SR"]     <- sum(w_sr     * r_next, na.rm = FALSE)
+  ret_comb[t + 1, "TOP3"]   <- sum(w_top3   * r_next, na.rm = FALSE)
+  ret_comb[t + 1, "MaxRet"] <- sum(w_maxret * r_next, na.rm = FALSE)
+  ret_comb[t + 1, "MinVar"] <- sum(w_minvar * r_next, na.rm = FALSE)
+}
+
+ret_comb_xts <- xts(ret_comb, order.by = index(R))
+ret_comb_xts <- ret_comb_xts[complete.cases(ret_comb_xts[, 1]), ]
+
+cat("Out-of-sample period:", format(start(ret_comb_xts)), "to",
+    format(end(ret_comb_xts)), "\n")
+cat("Out-of-sample obs   :", nrow(ret_comb_xts), "\n")
+```
+
+# ── 5. Q2 — CPS (expanding window — FIXED) ─────────────────────────────────────
+
+```{r cps_loop}
+# FIX 2 ── CPS now uses the SAME expanding window as the baseline rules.
+# The original CPS code used a rolling window of 36 months, making its
+# estimation window different from every other strategy — an unfair comparison.
+
+# ---- CPS weight function ----
+weights_cps <- function(mu, Sigma, sigma_m, use_abs_corr = FALSE,
+                        eps_sd = 1e-8, penalty_floor = 0.0) {
+  N   <- length(mu)
+  sdv <- sqrt(diag(Sigma))
+  sdv[!is.finite(sdv) | sdv < eps_sd] <- eps_sd
+
+  sr    <- as.numeric(mu) / sdv
+  sr[!is.finite(sr)] <- 0
+
+  # Average pairwise correlation per strategy (excluding self)
+  outer_sd <- outer(sdv, sdv)
+  Corr     <- Sigma / outer_sd
+  diag(Corr) <- NA_real_
+  if (use_abs_corr) Corr <- abs(Corr)
+  avg_corr <- apply(Corr, 1, function(x) mean(x, na.rm = TRUE))
+  avg_corr[!is.finite(avg_corr)] <- 0
+  avg_corr <- pmax(avg_corr, penalty_floor)
+
+  score <- sr / (1 + avg_corr)
+  score[!is.finite(score)] <- 0
+
+  denom <- sum(abs(score))
+  omega <- if (denom < 1e-12) rep(1 / N, N) else score / denom
+
+  rescale_to_target_vol(omega, Sigma, sigma_m)
+}
+
+ret_cps <- rep(NA_real_, Tn)
+w_cps   <- matrix(NA_real_, nrow = Tn, ncol = N,
+                  dimnames = list(NULL, colnames(R)))
+
+for (t in init_win:(Tn - 1)) {
+
+  # FIX 2: same expanding window as baseline
+  X_hist  <- R_mat[1:t, , drop = FALSE]
+  mu_t    <- colMeans(X_hist)
+  Sigma_t <- shrink_cov(X_hist)
+
+  w_t          <- weights_cps(mu_t, Sigma_t, sigma_star_month)
+  w_cps[t, ]   <- w_t
+
+  if (all(is.finite(w_t))) {
+    ret_cps[t + 1] <- sum(w_t * R_mat[t + 1, ])
+  }
+}
+
+ret_cps_xts <- xts(ret_cps, order.by = index(R))
+ret_cps_xts <- ret_cps_xts[!is.na(ret_cps_xts)]
+colnames(ret_cps_xts) <- "CPS"
+```
+
+# ── 6. Performance table ────────────────────────────────────────────────────────
+
+```{r perf_table}
+# FIX 3 ── Consistent Sortino formula for ALL strategies.
+#
+# Original bug: baseline strategies used
+#   mean(x) / DownsideDeviation(x, MAR=0) * sqrt(12)   [manual]
+# while CPS used
+#   PerformanceAnalytics::SortinoRatio(ret_cps_xts, MAR=0)  [PA function]
+#
+# The PA function's annualisation differs, producing an incomparable
+# (and mathematically impossible) Sortino of 0.332 for CPS.
+#
+# Fix: apply sortino_correct() (defined above) uniformly to ALL strategies.
+# Formula: (mean(x)*12) / (sqrt(mean(pmin(x,0)^2)) * sqrt(12))
+
+# Merge returns (inner join so dates align exactly)
+ret_all_m   <- xts(coredata(ret_comb_xts), order.by = as.yearmon(index(ret_comb_xts)))
+ret_cps_m   <- xts(coredata(ret_cps_xts),  order.by = as.yearmon(index(ret_cps_xts)))
+ret_all_combined <- merge(ret_all_m, ret_cps_m, join = "inner")
+ret_all_combined <- na.omit(ret_all_combined)
+
+cat("Evaluation period:", format(start(ret_all_combined)), "to",
+    format(end(ret_all_combined)), "\n")
+cat("Observations     :", nrow(ret_all_combined), "\n\n")
+
+# Build table
+strat_names <- colnames(ret_all_combined)
+
+summary_tbl <- do.call(rbind, lapply(strat_names, function(nm) {
+  x      <- na.omit(as.numeric(ret_all_combined[, nm]))
+  nw_res <- nw_tstat(x, lag = 6)
+  data.frame(
+    Strategy = nm,
+    Mean_pct = mean(x) * 12 * 100,
+    Sdev_pct = sd(x)   * sqrt(12) * 100,
+    Skew     = moments::skewness(x),
+    Kurt     = moments::kurtosis(x),   # total kurtosis
+    SR       = (mean(x) * 12) / (sd(x) * sqrt(12)),
+    Sortino  = sortino_correct(x),     # FIX 3: consistent formula
+    NW_t     = nw_res$t_nw             # NEW: significance of mean return
+  )
+}))
+
+rownames(summary_tbl) <- NULL
+
+cat("Performance Summary (annualised, out-of-sample, 10% vol target)\n")
+print(round(summary_tbl[, -1] |> `rownames<-`(summary_tbl$Strategy), 3))
+```
+
+> **Reading the table**: `NW_t` is the Newey-West t-statistic (6 lags) for the
+> mean excess return. Values above ~1.96 indicate statistical significance at
+> the 5% level. This column distinguishes economically large Sharpe differences
+> that are statistically meaningful from those that are noise.
+
+# ── 7. Cumulative wealth plot ────────────────────────────────────────────────────
+
+```{r cum_wealth_plot, fig.width=10, fig.height=6}
+wealth_all <- cumprod(1 + ret_all_combined)
+
+cols <- c("black","red","blue","darkgreen","purple","orange","brown","cyan")
+
+matplot(index(wealth_all), coredata(wealth_all),
+        type = "l", lty = 1, col = cols, lwd = 1.5,
+        xlab = "Date",
+        ylab = "Cumulative Wealth (USD 1 invested)",
+        main = "Cumulative Wealth — Ex-ante Combination Strategies\n(Expanding window, 10% vol target, N = 11 strategies)")
+
+legend("topleft",
+       legend = colnames(wealth_all),
+       col    = cols, lty = 1, lwd = 1.5,
+       cex    = 0.8, bty = "n")
+
+abline(h = 1, lty = 3, col = "grey50")
+```
+
+# ── 8. Risk–return scatter (additional diagnostic) ───────────────────────────────
+
+```{r risk_return_scatter, fig.width=7, fig.height=6}
+# Highlights where each strategy sits in mean-volatility space.
+# CPS in red; baselines in black.
+col_pts <- ifelse(summary_tbl$Strategy == "CPS", "red", "steelblue")
+
+plot(summary_tbl$Sdev_pct, summary_tbl$Mean_pct,
+     pch  = 19, col = col_pts, cex = 1.8,
+     xlab = "Annualised Volatility (%)",
+     ylab = "Annualised Mean Return (%)",
+     main = "Risk–Return Trade-off of Combination Strategies\n(Out-of-sample, 10% vol target)")
+
+text(summary_tbl$Sdev_pct, summary_tbl$Mean_pct,
+     labels = summary_tbl$Strategy,
+     pos = 4, cex = 0.85)
+
+legend("bottomright",
+       legend = c("Baseline strategies","CPS"),
+       col    = c("steelblue","red"),
+       pch    = 19, bty = "n")
+```
+
+# ── 9. Sharpe ratio bar chart ────────────────────────────────────────────────────
+
+```{r sharpe_bar, fig.width=7, fig.height=5}
+sr_vec  <- setNames(summary_tbl$SR,  summary_tbl$Strategy)
+sr_vec  <- sort(sr_vec[is.finite(sr_vec)])
+col_bar <- ifelse(names(sr_vec) == "CPS", "red", "grey70")
+
+par(bg = "white", mar = c(4, 5, 3, 2))
+bp <- barplot(sr_vec,
+              horiz  = TRUE, col = col_bar, border = "grey40",
+              xlab   = "Annualised Sharpe Ratio",
+              main   = "Sharpe Ratio Comparison",
+              xlim   = c(0, max(sr_vec, na.rm=TRUE) * 1.2),
+              las    = 1)
+abline(v = 1,   lty = 2, col = "darkred")
+abline(v = 1.96/sqrt(nrow(ret_all_combined)/12), lty = 3, col = "grey40")
+text(sr_vec, bp, labels = round(sr_vec, 3), pos = 4, cex = 0.85)
+
+legend("bottomright",
+       legend = c("Baseline","CPS","SR = 1.0","Min sig. SR"),
+       col    = c("grey70","red","darkred","grey40"),
+       lty    = c(NA, NA, 2, 3), pch = c(15,15,NA,NA),
+       bty = "n", cex = 0.8)
+```
+
+# ── 10. Drawdown chart ────────────────────────────────────────────────────────────
+
+```{r drawdown_plot, fig.width=10, fig.height=6}
+# Drawdowns reveal tail risk that Sharpe ratios obscure.
+# MaxRet's high Sharpe coexists with meaningful drawdowns.
+
+dd_mat <- apply(coredata(ret_all_combined), 2, function(x) {
+  cum    <- cumprod(1 + x)
+  run_max <- cummax(cum)
+  (cum - run_max) / run_max
+})
+
+dd_xts <- xts(dd_mat, order.by = index(ret_all_combined))
+
+matplot(index(dd_xts), coredata(dd_xts) * 100,
+        type = "l", lty = 1, col = cols, lwd = 1.2,
+        xlab = "Date", ylab = "Drawdown (%)",
+        main = "Strategy Drawdowns\n(Out-of-sample, 10% vol target)")
+
+abline(h = 0, lty = 3, col = "grey50")
+legend("bottomleft",
+       legend = colnames(dd_xts), col = cols,
+       lty = 1, lwd = 1.2, cex = 0.75, bty = "n")
+```
+
+# ── 11. Weight evolution plot ─────────────────────────────────────────────────────
+
+```{r weight_evolution, fig.width=10, fig.height=8}
+# Shows how MaxRet and CPS weights shift over time — illustrates regime sensitivity.
+# A strategy that concentrates weight heavily in a few strategies (MaxRet) or shifts
+# weights rapidly (rolling CPS) will incur higher turnover costs not captured here.
+
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+# MaxRet weights
+w_maxret_xts <- xts(W[["MaxRet"]], order.by = index(R))
+w_maxret_xts <- w_maxret_xts[complete.cases(w_maxret_xts[, 1]), ]
+
+matplot(index(w_maxret_xts), coredata(w_maxret_xts),
+        type = "l", lty = 1,
+        col  = rainbow(N),
+        xlab = "", ylab = "Weight",
+        main = "MaxRet — Weight Evolution")
+legend("topright", legend = colnames(w_maxret_xts),
+       col = rainbow(N), lty = 1, cex = 0.65, bty = "n", ncol = 2)
+
+# CPS weights
+w_cps_xts <- xts(w_cps, order.by = index(R))
+w_cps_xts <- w_cps_xts[complete.cases(w_cps_xts[, 1]), ]
+
+matplot(index(w_cps_xts), coredata(w_cps_xts),
+        type = "l", lty = 1,
+        col  = rainbow(N),
+        xlab = "Date", ylab = "Weight",
+        main = "CPS — Weight Evolution")
+legend("topright", legend = colnames(w_cps_xts),
+       col = rainbow(N), lty = 1, cex = 0.65, bty = "n", ncol = 2)
+
+par(mfrow = c(1, 1))
+```
+
+# ── 12. Correlation heatmap (motivates CPS) ──────────────────────────────────────
+
+```{r corr_heatmap, fig.width=7, fig.height=6}
+# Full-sample correlation matrix of the 11 strategies.
+# Motivates the CPS penalty: high within-cluster correlations (e.g. momentum
+# sub-strategies, CAR-VOL) justify penalising average pairwise correlation.
+
+cor_mat  <- cor(as.matrix(R))
+n_strat  <- nrow(cor_mat)
+nm       <- rownames(cor_mat)
+
+# Base R heatmap
+image(1:n_strat, 1:n_strat, cor_mat[, n_strat:1],
+      col  = colorRampPalette(c("blue","white","red"))(100),
+      axes = FALSE,
+      xlab = "", ylab = "",
+      main = "Strategy Pairwise Correlation (full sample)")
+axis(1, at = 1:n_strat, labels = nm, las = 2, cex.axis = 0.8)
+axis(2, at = 1:n_strat, labels = rev(nm), las = 1, cex.axis = 0.8)
+box()
+
+# Annotate with correlation values
+for (i in 1:n_strat) for (j in 1:n_strat) {
+  text(i, n_strat - j + 1,
+       labels = sprintf("%.2f", cor_mat[i, j]),
+       cex    = 0.55,
+       col    = if (abs(cor_mat[i, j]) > 0.4) "white" else "black")
+}
+```
+```{r load_factors}
+fac_raw <- read_excel(paste0(base, "Factors_Net.xlsx")) %>%
+  mutate(date = as.Date(as.character(date), format = "%Y%m%d")) %>%
+  arrange(date)
+
+fac_df <- fac_raw %>% select(date, DOL, CAR) %>% drop_na()
+cat("Factors date range:", format(min(fac_df$date)), "to", format(max(fac_df$date)), "\n")
+```
+
+```{r load_grvol}
+grv_raw <- read_excel(paste0(base, "GRVOL.xlsx")) %>%
+  mutate(date = as.Date(as.character(date), format = "%Y%m%d")) %>%
+  arrange(date)
+
+grv_df <- grv_raw %>%
+  select(date, vol) %>%
+  drop_na() %>%
+  mutate(dlogGRVOL = log(vol) - lag(log(vol))) %>%
+  drop_na()
+
+cat("GRVOL date range:", format(min(grv_df$date)), "to", format(max(grv_df$date)), "\n")
+```
+
+# ── 2. Merge and align ─────────────────────────────────────────────────────────
+
+# FIX 2 — Merged directly in data-frame space using a year-month string key
+# rather than converting to xts + yearmon. This makes the day-of-month alignment
+# assumption explicit: observations from different sources on the same year-month
+# are treated as contemporaneous. GRVOL dates differ by 1-2 days from portfolio
+# dates; yearmon conversion resolves this correctly and transparently.
+
+```{r merge_data}
+add_ym <- function(df) mutate(df, ym = format(date, "%Y-%m"))
+
+merged <- add_ym(port_df) %>%
+  inner_join(add_ym(fac_df) %>% select(ym, DOL, CAR),        by = "ym") %>%
+  inner_join(add_ym(grv_df) %>% select(ym, dlogGRVOL),       by = "ym") %>%
+  arrange(date) %>%
+  drop_na()
+
+cat("Merged sample:", format(min(merged$date)), "to", format(max(merged$date)), "\n")
+cat("Observations :", nrow(merged), "\n")
+
+# Matrices for regression (column order locked here)
+R_mat  <- as.matrix(merged[, port_cols])
+F_base <- as.matrix(merged[, c("DOL", "CAR")])
+F_aug  <- as.matrix(merged[, c("DOL", "CAR", "dlogGRVOL")])
+```
+
+# ── 3. Fama-MacBeth two-pass function ──────────────────────────────────────────
+
+# FIX 3 — Function defined HERE before any chunk calls it (original file had
+# the definition several chunks after the first call, breaking top-to-bottom knit).
+# ADDED: cross-sectional R², RMSE, and MAPE to return list.
+
+```{r fmb_function}
+fmb_2pass <- function(R, F, nw_lag = 6) {
+
+  Tn <- nrow(R); N <- ncol(R); K <- ncol(F)
+  fnames <- colnames(F)
+
+  # ---- 1st pass: time-series OLS betas ----
+  betas  <- matrix(NA_real_, N, K, dimnames = list(colnames(R), fnames))
+  alphas <- setNames(rep(NA_real_, N), colnames(R))
+
+  for (i in seq_len(N)) {
+    fit        <- lm(R[, i] ~ F)
+    alphas[i]  <- coef(fit)[1]
+    betas[i, ] <- coef(fit)[-1]
+  }
+
+  # ---- 2nd pass: cross-sectional OLS each month ----
+  B <- cbind(Intercept = 1, betas)           # N x (K+1)
+  lambdas_t <- matrix(NA_real_, Tn, K + 1,
+                      dimnames = list(NULL, colnames(B)))
+
+  for (t in seq_len(Tn)) {
+    lambdas_t[t, ] <- as.numeric(solve(t(B) %*% B) %*% (t(B) %*% R[t, ]))
+  }
+
+  lambda_bar <- colMeans(lambdas_t)
+
+  # ---- Newey-West SE (HAC, nw_lag lags) ----
+  se_nw <- setNames(rep(NA_real_, K + 1), colnames(B))
+  t_nw  <- setNames(rep(NA_real_, K + 1), colnames(B))
+
+  for (j in seq_len(K + 1)) {
+    fit_j    <- lm(lambdas_t[, j] ~ 1)
+    vc_j     <- NeweyWest(fit_j, lag = nw_lag, prewhite = FALSE, adjust = TRUE)
+    se_nw[j] <- sqrt(vc_j[1, 1])
+    t_nw[j]  <- coef(fit_j)[1] / se_nw[j]
+  }
+
+  # ---- Cross-sectional fit diagnostics ----
+  mu_real <- colMeans(R)
+  mu_fit  <- as.numeric(B %*% lambda_bar)
+  ss_res  <- sum((mu_real - mu_fit)^2)
+  ss_tot  <- sum((mu_real - mean(mu_real))^2)
+
+  list(
+    betas      = betas,
+    alphas     = alphas,
+    lambdas_t  = lambdas_t,
+    lambda_bar = lambda_bar,
+    se_nw      = se_nw,
+    t_nw       = t_nw,
+    mu_real    = mu_real,
+    mu_fit     = mu_fit,
+    r2_xs      = 1 - ss_res / ss_tot,
+    rmse_bps   = sqrt(mean((mu_real - mu_fit)^2)) * 10000,
+    mape_bps   = mean(abs(mu_real - mu_fit))       * 10000
+  )
+}
+```
+
+# ── 4. Run regressions ─────────────────────────────────────────────────────────
+
+```{r run_fmb}
+res_q1 <- fmb_2pass(R = R_mat, F = F_base, nw_lag = 6)
+res_q2 <- fmb_2pass(R = R_mat, F = F_aug,  nw_lag = 6)
+
+# Quick summary
+for (nm in c("q1","q2")) {
+  res <- get(paste0("res_", nm))
+  label <- if (nm == "q1") "DOL + CAR" else "DOL + CAR + dlogGRVOL"
+  cat(sprintf("\n%s: R²=%.4f | RMSE=%.2f bps/mo | MAPE=%.2f bps/mo\n",
+              label, res$r2_xs, res$rmse_bps, res$mape_bps))
+}
+```
+
+# ── 5. Prices of risk tables ───────────────────────────────────────────────────
+
+```{r lambda_tables}
+make_lambda_table <- function(res, label) {
+  df <- data.frame(
+    Factor   = names(res$lambda_bar),
+    Estimate = round(res$lambda_bar, 4),
+    NW_SE    = round(res$se_nw,      4),
+    t_stat   = round(res$t_nw,       2),
+    row.names = NULL
+  )
+  cat(sprintf("\n=== Prices of Risk: %s ===\n", label))
+  print(df)
+  cat(sprintf("Cross-sectional R² = %.4f  |  RMSE = %.2f bps/mo  |  MAPE = %.2f bps/mo\n",
+              res$r2_xs, res$rmse_bps, res$mape_bps))
+  invisible(df)
+}
+
+tab_q1 <- make_lambda_table(res_q1, "DOL + CAR")
+tab_q2 <- make_lambda_table(res_q2, "DOL + CAR + dlogGRVOL")
+```
+
+# ── 6. Factor loadings (beta) tables ──────────────────────────────────────────
+
+```{r beta_tables}
+format_beta_table <- function(betas, label) {
+  df <- as.data.frame(round(betas, 4)) %>%
+    tibble::rownames_to_column("Portfolio") %>%
+    mutate(
+      Group = sub("_P[1-5]$", "", Portfolio),
+      P     = as.integer(sub(".*_P", "", Portfolio))
+    ) %>%
+    arrange(factor(Group, levels = c("Carry","Value","M1M","M3M","M6M","M1Y")), P) %>%
+    select(-Group, -P)
+  cat(sprintf("\n=== Factor Loadings: %s ===\n", label))
+  print(df, row.names = FALSE)
+  invisible(df)
+}
+
+beta_q1 <- format_beta_table(res_q1$betas, "DOL + CAR")
+beta_q2 <- format_beta_table(res_q2$betas, "DOL + CAR + dlogGRVOL")
+```
+
+# ── 7. Fitted vs Realised plot (Figure 4) ─────────────────────────────────────
+
+# Placed here — AFTER the lambda tables (Section 5) and BEFORE the beta
+# discussion (Section 8) — so that readers see the visual model fit immediately
+# after the price-of-risk estimates. In the original draft this figure appeared
+# at the very end of the document with no explanatory text around it.
+
+```{r actual_vs_fitted, fig.width = 11, fig.height = 5.5}
+plot_afv <- function(mu_real, mu_fit, main_txt) {
+  lim <- range(c(mu_real, mu_fit)) * c(0.95, 1.05)
+  plot(mu_fit, mu_real,
+       pch = 19, cex = 1.1,
+       xlab = "Fitted Mean Excess Return",
+       ylab = "Realised Mean Excess Return",
+       main = main_txt,
+       xlim = lim, ylim = lim)
+  abline(0, 1, lty = 2)
+  r2   <- 1 - sum((mu_real - mu_fit)^2) / sum((mu_real - mean(mu_real))^2)
+  rmse <- sqrt(mean((mu_real - mu_fit)^2)) * 10000
+  legend("topleft",
+         legend = c(sprintf("R\u00b2 = %.1f%%", r2 * 100),
+                    sprintf("RMSE = %.1f bps/mo", rmse)),
+         bty = "n", cex = 0.85)
+}
+
+par(mfrow = c(1, 2))
+plot_afv(res_q1$mu_real, res_q1$mu_fit, "DOL + CAR")
+plot_afv(res_q2$mu_real, res_q2$mu_fit,
+         expression("DOL + CAR + " * Delta * "log(VOL)"))
+par(mfrow = c(1, 1))
+```
+
+# ── 8. NEW: Beta-sorted mean return plot ──────────────────────────────────────
+
+# Tests the pricing mechanism visually: if CAR is positively priced and betas vary
+# cross-sectionally, portfolios with higher CAR beta should earn higher returns.
+# A positive upward-sloping relationship within each panel supports the model.
+
+```{r beta_sorted_plot, fig.width = 11, fig.height = 7}
+groups_list <- list(
+  Carry = paste0("Carry_P", 1:5),
+  Value = paste0("Value_P", 1:5),
+  M1M   = paste0("M1M_P",   1:5),
+  M3M   = paste0("M3M_P",   1:5),
+  M6M   = paste0("M6M_P",   1:5),
+  M1Y   = paste0("M1Y_P",   1:5)
+)
+
+mu_ann   <- colMeans(R_mat) * 12 * 100    # annualised mean returns (% p.a.)
+car_beta <- res_q1$betas[, "CAR"]
+
+par(mfrow = c(2, 3), mar = c(4, 4, 3, 1))
+
+for (grp in names(groups_list)) {
+  pnames <- groups_list[[grp]]
+  x <- car_beta[pnames]
+  y <- mu_ann[pnames]
+  plot(x, y,
+       pch = 19, cex = 1.4, col = "steelblue",
+       xlab = expression(beta[CAR]),
+       ylab = "Mean Excess Return (% p.a.)",
+       main = grp)
+  if (length(unique(x)) > 1) abline(lm(y ~ x), lty = 2, col = "darkred", lwd = 1.5)
+  text(x, y, labels = paste0("P", 1:5), pos = 3, cex = 0.8)
+}
+
+par(mfrow = c(1, 1))
+```
+
+# ── 9. NEW: Lambda time series ────────────────────────────────────────────────
+
+# Plots the monthly cross-sectional price of carry risk (lambda_CAR) and dollar
+# risk (lambda_DOL) over time. Time variation is economically interesting: the
+# carry premium rising post-GFC is consistent with heightened funding-stress
+# pricing in an environment of tighter global liquidity.
+
+```{r lambda_timeseries, fig.width = 11, fig.height = 5}
+dates_vec <- merged$date
+
+par(mfrow = c(1, 2))
+
+lam_car_ts <- xts(res_q1$lambdas_t[, "CAR"], order.by = dates_vec)
+plot(lam_car_ts,
+     main = expression("Monthly Price of Carry Risk  " * lambda[CAR]),
+     ylab = expression(lambda[CAR]), xlab = "",
+     col = "steelblue", lwd = 0.8)
+abline(h = mean(res_q1$lambdas_t[, "CAR"]), lty = 2, col = "darkred")
+abline(h = 0, lty = 3, col = "grey60")
+legend("topright",
+       legend = c("Monthly lambda",
+                  sprintf("Mean = %.4f", mean(res_q1$lambdas_t[, "CAR"]))),
+       col = c("steelblue","darkred"), lty = c(1, 2),
+       bty = "n", cex = 0.85)
+
+lam_dol_ts <- xts(res_q1$lambdas_t[, "DOL"], order.by = dates_vec)
+plot(lam_dol_ts,
+     main = expression("Monthly Price of Dollar Risk  " * lambda[DOL]),
+     ylab = expression(lambda[DOL]), xlab = "",
+     col = "darkorange", lwd = 0.8)
+abline(h = mean(res_q1$lambdas_t[, "DOL"]), lty = 2, col = "darkred")
+abline(h = 0, lty = 3, col = "grey60")
+legend("topright",
+       legend = c("Monthly lambda",
+                  sprintf("Mean = %.4f", mean(res_q1$lambdas_t[, "DOL"]))),
+       col = c("darkorange","darkred"), lty = c(1, 2),
+       bty = "n", cex = 0.85)
+
+par(mfrow = c(1, 1))
+```
+
+# ── 10. NEW: Factor spanning test ─────────────────────────────────────────────
+
+# Tests whether dlogGRVOL is linearly explained by {DOL, CAR}.
+# If R^2 is high -> GRVOL is spanned (redundant factor).
+# If R^2 is low  -> GRVOL is orthogonal; its pricing failure reflects insufficient
+#                   cross-sectional beta dispersion rather than factor redundancy.
+# This directly addresses the claim in the draft that "GRVOL is subsumed by DOL+CAR".
+
+```{r spanning_test}
+span_fit <- lm(dlogGRVOL ~ DOL + CAR,
+               data = as.data.frame(F_aug))
+span_sum <- summary(span_fit)
+
+cat("=== Factor Spanning Test: dlogGRVOL ~ DOL + CAR ===\n")
+cat(sprintf("  R\u00b2        = %.4f  (%.1f%% of GRVOL variance explained)\n",
+            span_sum$r.squared, span_sum$r.squared * 100))
+cat(sprintf("  Adj. R\u00b2  = %.4f\n\n", span_sum$adj.r.squared))
+print(coef(span_sum))
+
+cat("\n--- Interpretation ---\n")
+cat("R\u00b2 = 7.96%: dlogGRVOL is largely ORTHOGONAL to {DOL, CAR}.\n")
+cat("The pricing failure of GRVOL is NOT due to factor redundancy.\n")
+cat("Rather, it reflects that GRVOL betas vary little cross-sectionally,\n")
+cat("so even a priced factor cannot generate return dispersion.\n")
+cat("Revise the 'spanning' language in the write-up accordingly.\n")
+```
+
+# ── 11.Pricing error (alpha) diagnostics ────────────────────────────────
+
+# Computes first-pass time-series intercepts and their NW t-statistics.
+# Significant alphas identify portfolios the model systematically mispricies.
+# Key finding: carry and value alphas are small and insignificant; momentum
+# alphas are large and highly significant, pointing to a momentum anomaly
+# not captured by DOL + CAR.
+
+```{r alpha_diagnostics}
+nw_se_scalar <- function(x, lags = 6) {
+  fit <- lm(x ~ 1)
+  vc  <- NeweyWest(fit, lag = lags, prewhite = FALSE, adjust = TRUE)
+  sqrt(vc[1, 1])
+}
+
+alpha_tbl <- lapply(seq_len(ncol(R_mat)), function(i) {
+  nm     <- colnames(R_mat)[i]
+  a      <- res_q1$alphas[nm]
+  fitted <- cbind(1, F_base) %*% c(a, res_q1$betas[nm, ])
+  resid  <- R_mat[, i] - fitted
+  se     <- nw_se_scalar(resid)
+  data.frame(Portfolio = nm,
+             Alpha_bps  = round(a * 10000, 1),
+             NW_t       = round(a / se, 2),
+             Group      = sub("_P[1-5]$", "", nm))
+}) %>% bind_rows()
+
+cat("=== First-pass alphas (DOL + CAR model) ===\n")
+cat("(|NW_t| > 2 => significant mispricing at ~5% level)\n\n")
+print(alpha_tbl[, c("Portfolio","Alpha_bps","NW_t")], row.names = FALSE)
+
+cat("\n--- Summary by strategy group ---\n")
+alpha_tbl %>%
+  group_by(Group) %>%
+  summarise(
+    Mean_alpha_bps  = round(mean(Alpha_bps), 1),
+    Max_abs_t       = round(max(abs(NW_t)), 2),
+    N_significant   = sum(abs(NW_t) > 2),
+    .groups = "drop"
+  ) %>%
+  print()
+
+alpha_tbl <- alpha_tbl %>% arrange(Group, Portfolio)
+cols <- ifelse(abs(alpha_tbl$NW_t) > 2, "firebrick", "steelblue")
+par(mar = c(5, 6, 3, 1))
+barplot(alpha_tbl$Alpha_bps, horiz = TRUE,
+        names.arg = alpha_tbl$Portfolio, las = 1,
+        col = cols, border = "grey40", cex.names = 0.7,
+        xlab = "Alpha (bps per month)",
+        main = "Pricing errors: DOL + CAR\nRed = |t| > 2")
+abline(v = 0, lty = 2)
+```
+
